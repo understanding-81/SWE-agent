@@ -4,7 +4,9 @@ import asyncio
 import copy
 import json
 import logging
+import re
 import time
+import uuid
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
 
@@ -26,6 +28,7 @@ from sweagent.agent.models import (
     HumanModel,
     HumanThoughtModel,
     InstanceStats,
+    LiteLLMModel,
     ModelConfig,
     get_model,
 )
@@ -593,6 +596,10 @@ class DefaultAgent(AbstractAgent):
         self.tools.install(self._env)
         self._chook.on_setup_attempt()
         self.info = AgentInfo()
+        if isinstance(self.model, LiteLLMModel):
+            # PostHog AI Observability: one session per agent run on an instance
+            safe_iid = re.sub(r"[^A-Za-z0-9\-_~.@()!':|]", "_", iid)
+            self.model.set_posthog_context(session_id=f"{safe_iid}-{uuid.uuid4().hex[:8]}", trace_id=None)
         self.info["swe_agent_hash"] = get_agent_commit_hash()
         self.info["swe_agent_version"] = __version__
         self.info["swe_rex_version"] = get_rex_version()
@@ -989,6 +996,14 @@ class DefaultAgent(AbstractAgent):
         step.execution_time = time.perf_counter() - execution_t0
         self._total_execution_time += step.execution_time
         self._chook.on_action_executed(step=step)
+        if isinstance(self.model, LiteLLMModel):
+            span_name = (step.tool_calls or [{}])[0].get("function", {}).get("name") or (run_action.split() or ["action"])[0]
+            self.model.capture_tool_span(
+                name=span_name,
+                input_state=run_action,
+                output_state=step.observation,
+                latency=step.execution_time,
+            )
         step.state = self.tools.get_state(env=self._env)
 
         if RETRY_WITH_OUTPUT_TOKEN in step.observation:
@@ -1247,6 +1262,9 @@ class DefaultAgent(AbstractAgent):
 
         n_step = len(self.trajectory) + 1
         self.logger.info("=" * 25 + f" STEP {n_step} " + "=" * 25)
+        if isinstance(self.model, LiteLLMModel):
+            # PostHog AI Observability: one trace per step (all model calls and the action run in it)
+            self.model.set_posthog_context(session_id=self.model.posthog_session_id, trace_id=str(uuid.uuid4()))
         step_output = self.forward_with_handling(self.messages)
         self.add_step_to_history(step_output)
 

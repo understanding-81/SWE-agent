@@ -1,0 +1,1 @@
+{ "provider": "litellm", "package": "posthog", "otel_init_file": "sweagent/agent/models.py" }

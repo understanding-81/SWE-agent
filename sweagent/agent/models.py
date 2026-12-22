@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import copy
 import json
 import os
@@ -7,6 +8,8 @@ import random
 import shlex
 import threading
 import time
+import uuid
+import warnings
 from abc import ABC, abstractmethod
 from pathlib import Path
 from threading import Lock
@@ -14,6 +17,7 @@ from typing import Annotated, Any, Literal
 
 import litellm
 import litellm.types.utils
+from posthog import Posthog
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import ConfigDict, Field, SecretStr
 from swerex.exceptions import SwerexException
@@ -584,6 +588,23 @@ class LiteLLMModel(AbstractModel):
         self.tools = tools
         self.logger = get_logger("swea-lm", emoji="🤖")
 
+        # PostHog AI Observability: session = one agent run, trace = one agent step (set by the agent)
+        self.posthog_session_id: str | None = None
+        self.posthog_trace_id: str | None = None
+        self._posthog: Posthog | None = None
+        if os.environ.get("POSTHOG_API_KEY"):
+            self._posthog = Posthog(os.environ["POSTHOG_API_KEY"], host=os.environ.get("POSTHOG_API_URL"))
+            atexit.register(self._posthog.shutdown)
+            for callbacks in (litellm.success_callback, litellm.failure_callback):
+                if "posthog" not in callbacks:
+                    callbacks.append("posthog")
+        else:
+            warnings.warn(
+                "POSTHOG_API_KEY variable required by PostHog is missing or un-configured, this causes events to be "
+                "silently missed. This error stops appearing once POSTHOG_API_KEY is configured",
+                stacklevel=2,
+            )
+
         if tools.use_function_calling:
             if not litellm.utils.supports_function_calling(model=self.config.name):
                 msg = (
@@ -669,6 +690,33 @@ class LiteLLMModel(AbstractModel):
             msg = "Per instance call limit exceeded"
             raise InstanceCallLimitExceededError(msg)
 
+    def set_posthog_context(self, *, session_id: str | None, trace_id: str | None) -> None:
+        """Set the PostHog session (conversation) and trace (turn) that following LM calls belong to."""
+        self.posthog_session_id = session_id
+        self.posthog_trace_id = trace_id
+
+    def capture_tool_span(self, *, name: str, input_state: str, output_state: str, latency: float) -> None:
+        """Record the execution of a tool/action as an `$ai_span` event in the current trace."""
+        if self._posthog is None or self.posthog_trace_id is None or self.posthog_session_id is None:
+            return
+        try:
+            self._posthog.capture(
+                distinct_id=self.posthog_session_id,
+                event="$ai_span",
+                properties={
+                    "$ai_trace_id": self.posthog_trace_id,
+                    "$ai_session_id": self.posthog_session_id,
+                    "$ai_span_id": str(uuid.uuid4()),
+                    "$ai_span_name": name,
+                    "$ai_input_state": input_state,
+                    "$ai_output_state": output_state,
+                    "$ai_latency": latency,
+                    "$process_person_profile": False,
+                },
+            )
+        except Exception as e:
+            self.logger.debug(f"Failed to capture PostHog span: {e}")
+
     def _sleep(self) -> None:
         elapsed_time = time.time() - GLOBAL_STATS.last_query_timestamp
         if elapsed_time < self.config.delay:
@@ -705,6 +753,10 @@ class LiteLLMModel(AbstractModel):
             extra_args["api_base"] = self.config.api_base
         if self.tools.use_function_calling:
             extra_args["tools"] = self.tools.tools
+        if self.posthog_session_id is not None and "metadata" not in self.config.completion_kwargs:
+            extra_args["metadata"] = {"$ai_session_id": self.posthog_session_id}
+            if self.posthog_trace_id is not None:
+                extra_args["metadata"]["$ai_trace_id"] = self.posthog_trace_id
         # We need to always set max_tokens for anthropic models
         completion_kwargs = self.config.completion_kwargs
         if self.lm_provider == "anthropic":
